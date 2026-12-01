@@ -3,8 +3,8 @@ package com.agentkeyboard.data.model
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 内置模型上下文窗口表:模型设置里的 contextWindow 为 0(未知)时,按模型 ID 推断窗口,
- * 不再让所有模型都按保守的 8k 折叠。只收录窗口公开且稳定的常见模型,查不到返回 null。
+ * 内置模型上下文窗口表:模型设置里的 contextWindow 为 0(未知)时,按模型 ID 推断窗口。
+ * 只收录窗口公开且稳定的常见模型,查不到用 [DEFAULT_WINDOW_TOKENS]。
  *
  * 推断值可能过时,也可能与中转站的实际配置不符,所以它只是起点:
  * - 运行时按窗口的 70% 折叠(ContextCompactor.foldBudget);
@@ -14,8 +14,13 @@ import java.util.concurrent.ConcurrentHashMap
  */
 object ModelWindows {
 
-    /** 查不到模型、也没有任何显式设置时的保守窗口 */
-    const val DEFAULT_WINDOW_TOKENS = 8_000
+    /**
+     * 查不到模型、也没有任何显式设置时的默认窗口(用户定:512K)。
+     * 按小了算只会白白压缩——系统提示加两三条检索结果就超预算,较早的资料全被压掉,回答质量直接受损;
+     * 按大了算不会出错:真实窗口较小时,服务端会报「上下文超长」,AgentRuntime 收紧重发并按报文记住上限
+     * (见 [learn]),代价只是多发一次被拒的请求。内置表里查得到的模型仍按表里的值走。
+     */
+    const val DEFAULT_WINDOW_TOKENS = 512_000
 
     /** 收紧窗口的下限:再小连系统提示和工具定义都放不下 */
     const val MIN_WINDOW_TOKENS = 2_048

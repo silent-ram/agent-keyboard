@@ -40,7 +40,7 @@ class RunDiagnosticsTest {
         assertTrue(text, text.contains("重试 1 次"))
         assertTrue(text, text.contains("收紧上下文 1 次"))
         assertTrue(text, text.contains("token 1200+300"))
-        assertTrue(text, text.contains("时间预算用尽"))
+        assertTrue(text, text.contains("时间上限用尽"))
         assertFalse("异常原文不进调试信息", text.contains("RAW-EXCEPTION-TEXT"))
         assertFalse("对话内容不进调试信息", text.contains("用户的提问原文"))
     }

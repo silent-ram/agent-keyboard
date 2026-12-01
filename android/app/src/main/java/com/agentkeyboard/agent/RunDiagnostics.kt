@@ -70,8 +70,7 @@ object RunDiagnostics {
 
     fun stopLabel(reason: StopReason): String = when (reason) {
         StopReason.STEP_LIMIT -> "步数用尽"
-        StopReason.TIME_BUDGET -> "时间预算用尽"
-        StopReason.TOKEN_BUDGET -> "token 预算用尽"
+        StopReason.TIME_BUDGET -> "时间上限用尽"
         StopReason.MODEL_LENGTH -> "达到输出长度上限"
         StopReason.FILTERED -> "被内容过滤中断"
     }

@@ -105,7 +105,7 @@ data class AgentTraceStep(
 }
 
 /** 循环提前结束的原因(批次 1:收尾回答 / 诊断用) */
-enum class StopReason { STEP_LIMIT, TIME_BUDGET, TOKEN_BUDGET, MODEL_LENGTH, FILTERED }
+enum class StopReason { STEP_LIMIT, TIME_BUDGET, MODEL_LENGTH, FILTERED }
 
 /**
  * 一轮任务的运行摘要(与终态事件一起下发)。

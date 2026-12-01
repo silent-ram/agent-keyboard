@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -32,7 +33,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.InterceptPlatformTextInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.WindowInfo
 import androidx.compose.material3.Button
@@ -182,6 +185,10 @@ interface PanelCallbacks {
     fun onClosePanel()
     fun onSend(text: String)
     fun onInputValueChanged(value: TextFieldValue) {}
+    /** 面板输入框获得焦点:键入路线切回面板(与「点宿主输入框改道宿主」互为往返) */
+    fun onComposerFocusGained() {}
+    /** 点面板消息流等空白区域:输入框失焦,键入改道宿主(按钮的点击自行消费,不触发) */
+    fun onPanelBodyTapped() {}
     fun onNewConversation() {}
     fun onInsert(message: PanelMessage.Result)
     fun onCopy(text: String)
@@ -464,7 +471,9 @@ private fun AgentChatArea(state: PanelUiState, callbacks: PanelCallbacks) {
         }
         LazyColumn(
             state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
+            modifier = Modifier.weight(1f).fillMaxWidth()
+                // 点消息流等空白区域也让输入框失焦:键入改道宿主,点输入框切回;按钮的点击自行消费,不受影响
+                .pointerInput(Unit) { detectTapGestures { callbacks.onPanelBodyTapped() } },
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             itemsIndexed(state.messages) { _, message ->
@@ -907,9 +916,11 @@ internal fun PanelTextField(
     modifier: Modifier = Modifier,
     maxLines: Int = 4,
     minLines: Int = 1,
+    onFocusGained: (() -> Unit)? = null,
 ) {
     val focusRequester = remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
     val hostWindow = LocalWindowInfo.current
     // The editor keeps window focus while Fcitx routes keys to this composer.
     val composerWindow = remember(hostWindow, imeInputMode) {
@@ -919,6 +930,8 @@ internal fun PanelTextField(
     }
     LaunchedEffect(imeInputMode) {
         if (imeInputMode) focusRequester.requestFocus()
+        // 键入改道宿主(用户点了宿主输入框):面板输入框失焦,边框变灰、光标消失
+        else focusManager.clearFocus()
     }
         CompositionLocalProvider(LocalWindowInfo provides composerWindow) {
             InterceptPlatformTextInput(interceptor = { _, _ -> awaitCancellation() }) {
@@ -928,7 +941,10 @@ internal fun PanelTextField(
                 modifier = modifier
                     .heightIn(min = 48.dp)
                     .focusRequester(focusRequester)
-                    .onFocusChanged { focused = it.isFocused }
+                    .onFocusChanged {
+                        focused = it.isFocused
+                        if (it.isFocused) onFocusGained?.invoke()
+                    }
                     .background(InputBg, androidx.compose.material3.MaterialTheme.shapes.small)
                     .border(1.dp, if (focused) PrimaryBlue else LineGray, androidx.compose.material3.MaterialTheme.shapes.small),
                 textStyle = androidx.compose.ui.text.TextStyle(color = BodyText, fontSize = 14.sp, lineHeight = 20.sp),
@@ -962,6 +978,7 @@ private fun InputRow(state: PanelUiState, callbacks: PanelCallbacks) {
             imeInputMode = state.imeInputMode,
             hint = stringResource(R.string.panel_input_hint),
             modifier = Modifier.weight(1f),
+            onFocusGained = callbacks::onComposerFocusGained,
         )
         AssistantIconButton(
             icon = if (state.busy) R.drawable.assistant_stop else R.drawable.ic_baseline_arrow_upward_24,

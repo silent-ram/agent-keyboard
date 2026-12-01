@@ -4,17 +4,22 @@ import com.agentkeyboard.ai.EngineMessage
 import com.agentkeyboard.tools.ToolResultWrapper
 
 /**
- * 多轮上下文折叠(FR-B10 / 12-对话面板设计 §6,纯函数):
+ * 多轮上下文折叠(FR-B10 / 12-对话面板设计 §6,纯函数)。口径参照成熟的 agent harness:
+ * 按窗口占用触发、从最旧开始、先压过程再压结论、压到够用就停:
  * - 预算 = contextWindow × 70%,其余 30% 留给工具定义、本次输出和 token 估算误差;
  * - 预算内不折叠:完整原文比摘要可靠,折叠只在超预算时发生;
- * - 超预算时逐级收紧,每级之后预算内即停:
+ * - 超预算时逐级收紧,每一级内部都**自最旧起逐条压、预算内即停**,能保住全文的尽量保住:
  *   1. 旧轮的工具结果压缩为摘要行(保留 toolCallId 与 assistant.toolCalls 配对,协议必需),
  *      首条用户输入压到 ≤200 字;摘要取包裹内正文并重新包裹,分隔符始终成对
  *      (提示注入边界不被截断破坏);
  *   2. 旧轮自最旧起精简为「问句 + 回答」两段——去掉工具交换,角色保持不变,
  *      不把旧回答提升为系统消息;仍超则自最旧整轮丢弃,并附系统注记;
- *   3. 当前轮从不丢弃:当前轮较早步骤的工具结果折叠为较长摘要,最新一批保留全文。
+ *   3. 当前轮从不丢弃:较早的工具结果自最旧的一批起折叠为较长摘要,最新一批始终全文。
  * - token 估算:中文 1 字 ≈1 token,英文 4 字符 ≈1 token(保守),assistant 的工具调用参数一并计入。
+ *
+ * 与成熟 harness 的差距:这里只有确定性的截断/精简,没有用模型给旧对话写摘要
+ * (Claude Code 的 auto-compact、Gemini CLI 的压缩是那么做的)。输入法场景的历史很少大到需要它,
+ * 而它要在每轮开始多等一次模型调用,所以没做。
  */
 object ContextCompactor {
 
@@ -62,51 +67,100 @@ object ContextCompactor {
         val turnStart = currentTurnStart.coerceIn(0, messages.size)
         // 预算内原样发送
         if (totalTokens(messages) <= budgetTokens) return messages
-        val folded = foldOldToolResults(messages, turnStart)
+        // 1) 旧轮:首条用户输入压短;工具结果自最旧起逐条折叠
+        val clipped = clipFirstUser(messages, turnStart)
+        val folded = foldOldestFirst(clipped, budgetTokens, oldTurnToolIndices(clipped, turnStart)) {
+            foldTool(it, TOOL_SUMMARY_LIMIT)
+        }
         if (totalTokens(folded) <= budgetTokens) return folded
+        // 2) 旧轮精简 / 自最旧整轮丢弃(逐组进行,够用即停)
         val trimmed = dropOldest(folded, budgetTokens, turnStart)
         if (totalTokens(trimmed) <= budgetTokens) return trimmed
-        // 当前轮从不丢弃,丢弃后其位置固定在表尾,据此换算新起点
+        // 3) 当前轮从不丢弃:较早的工具结果自最旧的一批起逐条折叠,最新一批始终全文。
+        //    丢弃旧轮后当前轮的位置固定在表尾,据此换算新起点
         val currentLen = messages.size - turnStart
         val newStart = (trimmed.size - currentLen).coerceIn(0, trimmed.size)
-        return foldEarlierCurrentTurnTools(trimmed, newStart)
+        return foldOldestFirst(trimmed, budgetTokens, earlierCurrentTurnToolIndices(trimmed, newStart)) {
+            foldTool(it, CURRENT_TURN_TOOL_SUMMARY_LIMIT)
+        }
     }
 
-    /** 旧轮折叠:tool → 摘要行;第一条 user → ≤200 字;其余保留 */
+    /**
+     * 自最旧起对 [candidates](索引从旧到新)逐条应用 [fold],每压一条就重新计费,预算内即停——
+     * 能保住全文的尽量保住。折叠后不比原来短的条目跳过(折叠只减不增)。
+     */
+    private fun foldOldestFirst(
+        messages: List<EngineMessage>,
+        budgetTokens: Int,
+        candidates: List<Int>,
+        fold: (EngineMessage) -> EngineMessage,
+    ): List<EngineMessage> {
+        var total = totalTokens(messages)
+        var out: MutableList<EngineMessage>? = null
+        for (i in candidates) {
+            if (total <= budgetTokens) break
+            val before = out?.get(i) ?: messages[i]
+            val after = fold(before)
+            if (after === before) continue
+            val delta = tokenOf(after) - tokenOf(before)
+            if (delta >= 0) continue
+            if (out == null) out = messages.toMutableList()
+            out[i] = after
+            total += delta
+        }
+        return out ?: messages
+    }
+
+    /** 旧轮里的工具结果,索引从旧到新(0 是 system) */
+    private fun oldTurnToolIndices(messages: List<EngineMessage>, currentTurnStart: Int): List<Int> =
+        (1 until currentTurnStart).filter { messages[it].role == "tool" }
+
+    /**
+     * 当前轮里、最后一批之前的工具结果,自最旧的一批起。
+     * 一批 = 一条带 toolCalls 的 assistant 到下一条带 toolCalls 的 assistant 之间的 tool 消息。
+     */
+    private fun earlierCurrentTurnToolIndices(messages: List<EngineMessage>, currentTurnStart: Int): List<Int> {
+        val batches = (currentTurnStart until messages.size).filter {
+            messages[it].role == "assistant" && !messages[it].toolCalls.isNullOrEmpty()
+        }
+        if (batches.size < 2) return emptyList()
+        return batches.zipWithNext { a, b -> (a + 1 until b).filter { messages[it].role == "tool" } }.flatten()
+    }
+
+    /**
+     * 旧轮折叠的全量形态:首条 user → ≤200 字;旧轮 tool → 摘要行。
+     * [compact] 走的是逐条进行的 [foldOldestFirst],这里一次折完,供需要「全部折过」的调用方与测试使用。
+     */
     internal fun foldOldToolResults(messages: List<EngineMessage>, currentTurnStart: Int): List<EngineMessage> {
         var firstUserSeen = false
-        return messages.mapIndexedNotNull { i, m ->
+        return messages.mapIndexed { i, m ->
             when {
                 i >= currentTurnStart -> m
                 m.role == "tool" -> foldTool(m, TOOL_SUMMARY_LIMIT)
                 m.role == "user" && !firstUserSeen -> {
                     firstUserSeen = true
-                    if (m.content.length > FIRST_USER_SUMMARY_LIMIT) {
-                        // 首条提问只取开头(任务意图在前),但仍在句子边界切断
-                        m.copy(content = clipAtBoundary(m.content, FIRST_USER_SUMMARY_LIMIT) + "…(已精简)")
-                    } else m
+                    shortenFirstUser(m)
                 }
                 else -> m
             }
         }
     }
 
-    /**
-     * 当前轮内:最后一个带 toolCalls 的 assistant 之前的工具结果折叠为摘要(较长),
-     * 其后的最新一批工具结果保留全文——模型下一步最依赖的是刚拿到的结果。
-     */
-    internal fun foldEarlierCurrentTurnTools(messages: List<EngineMessage>, currentTurnStart: Int): List<EngineMessage> {
-        val lastBatch = (messages.lastIndex downTo currentTurnStart).firstOrNull {
-            messages[it].role == "assistant" && !messages[it].toolCalls.isNullOrEmpty()
-        } ?: return messages
-        return messages.mapIndexed { i, m ->
-            if (i in currentTurnStart until lastBatch && m.role == "tool") {
-                foldTool(m, CURRENT_TURN_TOOL_SUMMARY_LIMIT)
-            } else {
-                m
-            }
-        }
+    /** 首条用户输入压到 ≤200 字(任务意图在前);没超长时整表原样返回 */
+    private fun clipFirstUser(messages: List<EngineMessage>, currentTurnStart: Int): List<EngineMessage> {
+        val index = (1 until currentTurnStart).firstOrNull { messages[it].role == "user" } ?: return messages
+        val shortened = shortenFirstUser(messages[index])
+        if (shortened === messages[index]) return messages
+        return messages.toMutableList().also { it[index] = shortened }
     }
+
+    private fun shortenFirstUser(m: EngineMessage): EngineMessage =
+        if (m.content.length > FIRST_USER_SUMMARY_LIMIT) {
+            // 首条提问只取开头(任务意图在前),但仍在句子边界切断
+            m.copy(content = clipAtBoundary(m.content, FIRST_USER_SUMMARY_LIMIT) + "…(已精简)")
+        } else {
+            m
+        }
 
     /** 摘要取包裹内正文再重新包裹:旧实现直接 take 整段,开标记占去大半额度且闭标记被截掉 */
     private fun foldTool(m: EngineMessage, limit: Int): EngineMessage {

@@ -60,6 +60,57 @@ class ContextCompactorTest {
         assertEquals(short, out[1])
     }
 
+    private fun callOf(id: String) = EngineMessage("assistant", "", toolCalls = listOf(com.agentkeyboard.ai.EngineToolCall(id, "web_search", "{}")))
+
+    private fun toolOf(id: String) = EngineMessage("tool", "very long tool result ".repeat(50), toolCallId = id, toolName = "web_search")
+
+    /** 每条工具结果 266 token 左右,折成摘要后省下 130~220 token:下面的预算按这个量取 */
+    @Test
+    fun `逐条折叠 - 旧轮压到够用就停 能留全文的都留着`() {
+        val messages = listOf(
+            EngineMessage("system", "sys"),
+            EngineMessage("user", "旧问题"),
+            callOf("c1"), toolOf("c1"),
+            callOf("c2"), toolOf("c2"),
+            EngineMessage("assistant", "旧回答"),
+            EngineMessage("user", "当前问题"),
+        )
+        val total = ContextCompactor.totalTokens(messages)
+        // 只超了一点:压最旧的一条就够了,较新的那条留全文
+        val slightlyOver = ContextCompactor.compact(messages, budgetTokens = total - 150, currentTurnStart = 7)
+        assertTrue(slightlyOver.first { it.toolCallId == "c1" }.content.startsWith(ContextCompactor.FOLDED_PREFIX))
+        assertEquals("较新的旧轮结果不必压", messages.first { it.toolCallId == "c2" }.content, slightlyOver.first { it.toolCallId == "c2" }.content)
+        assertTrue(ContextCompactor.totalTokens(slightlyOver) <= total - 150)
+        // 超得多:自最旧起两条都压
+        val farOver = ContextCompactor.compact(messages, budgetTokens = total - 400, currentTurnStart = 7)
+        assertTrue(farOver.first { it.toolCallId == "c1" }.content.startsWith(ContextCompactor.FOLDED_PREFIX))
+        assertTrue(farOver.first { it.toolCallId == "c2" }.content.startsWith(ContextCompactor.FOLDED_PREFIX))
+        assertTrue(ContextCompactor.totalTokens(farOver) <= total - 400)
+    }
+
+    @Test
+    fun `逐条折叠 - 当前轮较早的结果自最旧的一批起逐批压 最新一批始终全文`() {
+        val messages = listOf(
+            EngineMessage("system", "sys"),
+            EngineMessage("user", "当前问题"),
+            callOf("c1"), toolOf("c1"),
+            callOf("c2"), toolOf("c2"),
+            callOf("c3"), toolOf("c3"),
+        )
+        val total = ContextCompactor.totalTokens(messages)
+        // 只超了一点:压最旧的一批就够,后两批都是全文——它们是本轮作答的证据
+        val slightlyOver = ContextCompactor.compact(messages, budgetTokens = total - 100, currentTurnStart = 1)
+        assertTrue(slightlyOver.first { it.toolCallId == "c1" }.content.startsWith(ContextCompactor.FOLDED_PREFIX))
+        assertEquals(messages.first { it.toolCallId == "c2" }.content, slightlyOver.first { it.toolCallId == "c2" }.content)
+        assertEquals(messages.first { it.toolCallId == "c3" }.content, slightlyOver.first { it.toolCallId == "c3" }.content)
+        assertEquals(messages.size, slightlyOver.size)
+        // 超得多:前两批都压,最新一批仍是全文
+        val farOver = ContextCompactor.compact(messages, budgetTokens = total - 300, currentTurnStart = 1)
+        assertTrue(farOver.first { it.toolCallId == "c1" }.content.startsWith(ContextCompactor.FOLDED_PREFIX))
+        assertTrue(farOver.first { it.toolCallId == "c2" }.content.startsWith(ContextCompactor.FOLDED_PREFIX))
+        assertEquals("最新一批永远不压", messages.first { it.toolCallId == "c3" }.content, farOver.first { it.toolCallId == "c3" }.content)
+    }
+
     /**
      * 方案 3.2:每一级折叠都不能破坏 assistant.toolCalls 与 tool 回复的配对——
      * 孤儿的 tool 消息或没有回复的 tool_calls 会被 OpenAI 兼容 API 以 400 拒绝。
@@ -99,9 +150,10 @@ class ContextCompactorTest {
             assertTrue(out.any { it.content == "当前问题" })
             assertTrue(out.any { it.toolCallId == "c3" })
         }
-        // 800:两轮旧工具结果都折成摘要,toolCallId 不变
+        // 800:只超了一点,压最旧的一条就回到预算内,较新的那条留全文(逐条压、够用即停)
         val folded = ContextCompactor.compact(messages, budgetTokens = 800, currentTurnStart = 8)
-        assertEquals(setOf("c1", "c2"), folded.filter { it.content.startsWith("[工具结果已折叠]") }.mapNotNull { it.toolCallId }.toSet())
+        assertEquals(setOf("c1"), folded.filter { it.content.startsWith("[工具结果已折叠]") }.mapNotNull { it.toolCallId }.toSet())
+        assertEquals(messages.first { it.toolCallId == "c2" }.content, folded.first { it.toolCallId == "c2" }.content)
         // 350:更早的一轮放不下被整轮丢弃(没有回答可留),后一轮只留问答;只剩当前轮的 c3
         val dropped = ContextCompactor.compact(messages, budgetTokens = 350, currentTurnStart = 8)
         assertEquals(listOf("c3"), dropped.mapNotNull { it.toolCallId })

@@ -1261,7 +1261,12 @@ class AgentRuntimeTest {
     }
     }
 
-    /** 收尾请求至少需要 3s:时间预算已用完时不再发请求,以 Incomplete(TIME_BUDGET) 结束 */
+    /** ASK 的整轮兜底时限(毫秒):下面的时限类用例都按它取相对值,不写死数字 */
+    private val askWallMs get() = budgetFor(TaskType.ASK).wallClockMs
+
+    private fun ms(value: Long): Long = value * 1_000_000L
+
+    /** 收尾请求至少需要 3s:兜底时限已用完时不再发请求,以 Incomplete(TIME_BUDGET) 结束 */
     @Test
     fun `收尾 - 剩余时间不足时不再发请求,以未完成结束`() { runBlocking {
         val h = Harness()
@@ -1273,8 +1278,8 @@ class AgentRuntimeTest {
             toolMaxSteps = 1,
             llm = { _, _, _, _, _, _, _ ->
                 calls++
-                // 工具步做完时 30s 预算只剩 1.5s
-                nowNs += 28_500_000_000L
+                // 工具步做完时兜底时限只剩 1.5s
+                nowNs += ms(askWallMs - 1_500)
                 ToolCallResult.ToolCalls("", listOf(EngineToolCall("c$calls", "fetch_page", "{}")))
             },
             monotonicClock = { nowNs },
@@ -1287,7 +1292,7 @@ class AgentRuntimeTest {
         assertEquals(1, calls)
         val incomplete = events.filterIsInstance<AgentEvent.Incomplete>().single()
         assertEquals(StopReason.TIME_BUDGET, incomplete.stopReason)
-        assertTrue(incomplete.reason.contains("时间预算"))
+        assertTrue(incomplete.reason.contains("时间上限"))
         org.junit.Assert.assertNull(incomplete.bestDraft)
         assertEquals(SessionStatus.INCOMPLETE, h.sessionDao.sessions[0].status)
         collectJob.cancel(); scope.coroutineContext[Job]?.cancelChildren()
@@ -1333,7 +1338,7 @@ class AgentRuntimeTest {
     }
     }
 
-    /** 时间预算剩不到 25% 时退出循环,把剩余时间留给收尾请求 */
+    /** 兜底时限剩不到 25% 时退出循环,把剩余时间留给收尾请求(正常用不到,这里把时钟直接拨过去) */
     @Test
     fun `预算 - 时间剩不到 25% 时退出循环并发收尾请求`() { runBlocking {
         val h = Harness()
@@ -1347,8 +1352,8 @@ class AgentRuntimeTest {
                 h.receivedMessages += messages
                 h.receivedToolIds += tools.map { it.id }
                 if (calls == 1) {
-                    // ASK 的 30s 预算用掉 24s:还剩 6s,不到 25%
-                    nowNs += 24_000_000_000L
+                    // ASK 的兜底时限用掉 80%:还剩 20%,不到 25%
+                    nowNs += ms(askWallMs * 4 / 5)
                     ToolCallResult.ToolCalls("", listOf(EngineToolCall("c1", "fetch_page", "{}")))
                 } else {
                     ToolCallResult.Content("用已有资料作答")
@@ -1367,33 +1372,7 @@ class AgentRuntimeTest {
         assertEquals("用已有资料作答", finished.content)
         assertTrue(finished.summary.partial)
         assertEquals(StopReason.TIME_BUDGET, finished.summary.stopReason)
-        assertEquals(24_000L, finished.summary.totalMs)
-        collectJob.cancel(); scope.coroutineContext[Job]?.cancelChildren()
-    }
-    }
-
-    /** 累计输入 token 超过预算上限时退出循环,交给收尾请求 */
-    @Test
-    fun `预算 - 累计输入 token 超限时退出循环并发收尾请求`() { runBlocking {
-        val h = Harness()
-        // ASK 的输入 token 上限 48k:第一步就超了
-        h.llmScript += ToolCallResult.ToolCalls(
-            "", listOf(EngineToolCall("c1", "fetch_page", "{}")), com.agentkeyboard.ai.TokenUsage(49_000, 20, 49_020),
-        )
-        h.llmScript += ToolCallResult.Content("收尾回答")
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
-        val engine = h.buildEngine(scope)
-        val events = mutableListOf<AgentEvent>()
-        val collectJob = scope.launch { engine.events.collect { events += it } }
-        withTimeout(5000) { engine.start(Task(TaskType.ASK, "问")).join() }
-        delay(100)
-
-        assertEquals(2, h.receivedMessages.size)
-        assertTrue(h.receivedToolIds.last().isEmpty())
-        val finished = events.filterIsInstance<AgentEvent.Finished>().single()
-        assertTrue(finished.summary.partial)
-        assertEquals(StopReason.TOKEN_BUDGET, finished.summary.stopReason)
-        assertEquals(49_000L, finished.summary.promptTokens)
+        assertEquals(askWallMs * 4 / 5, finished.summary.totalMs)
         collectJob.cancel(); scope.coroutineContext[Job]?.cancelChildren()
     }
     }
@@ -1442,8 +1421,8 @@ class AgentRuntimeTest {
             scope,
             llm = { _, _, _, _, _, _, _ ->
                 calls++
-                // 首次请求在 20s 预算里耗掉 12s 才拿到 429:只剩 8s,等不起 10s 的 Retry-After
-                nowNs += 12_000_000_000L
+                // 首次请求把兜底时限耗到只剩 8s:等不起 10s 的 Retry-After
+                nowNs += ms(budgetFor(TaskType.HELP_WRITE).wallClockMs - 8_000)
                 throw rateLimit429("10")
             },
             monotonicClock = { nowNs },
@@ -1476,11 +1455,11 @@ class AgentRuntimeTest {
             engine.events.collect { events += it }
         }
         engine.start(Task(TaskType.ASK, "问")).join()
-        // 恰好在 ASK 的 30s 总时限处中断,而不是一直挂着等用户手动停止
-        assertEquals(30_000L, testScheduler.currentTime)
+        // 恰好在 ASK 的整轮兜底时限处中断,而不是一直挂着等用户手动停止
+        assertEquals(askWallMs, testScheduler.currentTime)
         val failed = events.filterIsInstance<AgentEvent.Failed>().single()
         assertEquals(ErrorKind.TIMEOUT.name, failed.error.kind)
-        assertEquals(30_000L, failed.summary.totalMs)
+        assertEquals(askWallMs, failed.summary.totalMs)
         assertTrue("没有任何可交付内容,不转收尾", events.none { it is AgentEvent.Finished || it is AgentEvent.Incomplete })
         collection.cancel()
     }
@@ -1504,9 +1483,158 @@ class AgentRuntimeTest {
             engine.events.collect { events += it }
         }
         engine.start(Task(TaskType.ASK, "问")).join()
-        assertEquals(30_000L, testScheduler.currentTime)
+        assertEquals(askWallMs, testScheduler.currentTime)
         assertEquals(2, calls)
         assertEquals(ErrorKind.TIMEOUT.name, events.filterIsInstance<AgentEvent.Failed>().single().error.kind)
+        collection.cancel()
+    }
+
+    /** 回答正文的头部:超过「正在写回答」的字数门槛(200 字) */
+    private val answerHead = "根据资料，各部门的职责如下。".repeat(20)
+
+    /** 模型在 [afterMs] 之后才把回答写完:跨越兜底时限,验证「正在写回答的流不掐」 */
+    private fun answerFinishedAt(afterMs: Long) = askWallMs + afterMs
+
+    /**
+     * 兜底时限到点时模型正在写回答,不掐,写多长都让它写完。
+     * 虚拟时钟:ASK 的兜底时限之后 10s 才写完。
+     */
+    @Test
+    fun `预算 - 回答写到一半时限到点时不掐,让它写完`() = runTest {
+        val h = Harness()
+        val tail = "以上是各部门的职责。"
+        val events = mutableListOf<AgentEvent>()
+        val engine = h.buildEngine(
+            this,
+            llm = { _, _, _, _, _, _, onDelta ->
+                onDelta(answerHead)
+                delay(answerFinishedAt(10_000))
+                onDelta(answerHead + tail)
+                ToolCallResult.Content(answerHead + tail)
+            },
+            monotonicClock = { testScheduler.currentTime * 1_000_000L },
+        )
+        val collection = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            engine.events.collect { events += it }
+        }
+        engine.start(Task(TaskType.ASK, "问")).join()
+
+        assertEquals(answerFinishedAt(10_000), testScheduler.currentTime)
+        val finished = events.filterIsInstance<AgentEvent.Finished>().single()
+        assertEquals("回答是完整的", answerHead + tail, finished.content)
+        assertTrue("诊断里如实反映超出了时限", finished.summary.totalMs > askWallMs)
+        assertTrue(events.none { it is AgentEvent.Incomplete || it is AgentEvent.Failed })
+        collection.cancel()
+    }
+
+    /** 到点时只有几个字的工具步前言:不算在写回答,照旧到点掐断、保留已生成的部分 */
+    @Test
+    fun `预算 - 到点时没有正文照旧掐断`() = runTest {
+        val h = Harness()
+        val events = mutableListOf<AgentEvent>()
+        val engine = h.buildEngine(
+            this,
+            llm = { _, _, _, _, _, _, onDelta ->
+                onDelta("我来查一下")
+                delay(askWallMs + 30_000)
+                ToolCallResult.Content("我来查一下后面的内容")
+            },
+            monotonicClock = { testScheduler.currentTime * 1_000_000L },
+        )
+        val collection = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            engine.events.collect { events += it }
+        }
+        engine.start(Task(TaskType.ASK, "问")).join()
+
+        assertEquals(askWallMs, testScheduler.currentTime)
+        val incomplete = events.filterIsInstance<AgentEvent.Incomplete>().single()
+        assertEquals("我来查一下", incomplete.content)
+        assertTrue(incomplete.reason.contains("超时中断"))
+        assertEquals(StopReason.TIME_BUDGET, incomplete.stopReason)
+        collection.cancel()
+    }
+
+    /** 单轮动作不带工具,出了字就是在写回答:长回答同样不受时限限制 */
+    @Test
+    fun `预算 - 单轮动作的长回答不受时限限制`() = runTest {
+        val h = Harness()
+        val events = mutableListOf<AgentEvent>()
+        val engine = h.buildEngine(
+            this,
+            llm = { _, _, _, _, _, _, onDelta ->
+                onDelta("译文开头")
+                delay(answerFinishedAt(10_000))
+                onDelta("译文开头，译文结尾。")
+                ToolCallResult.Content("译文开头，译文结尾。")
+            },
+            monotonicClock = { testScheduler.currentTime * 1_000_000L },
+        )
+        val collection = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            engine.events.collect { events += it }
+        }
+        engine.start(Task(TaskType.ASK, "问", singleTurn = true)).join()
+
+        assertEquals(answerFinishedAt(10_000), testScheduler.currentTime)
+        assertEquals("译文开头，译文结尾。", events.filterIsInstance<AgentEvent.Finished>().single().content)
+        collection.cancel()
+    }
+
+    /** 写了一段正文、结束后却要调工具:时限已到,保留正文,不转入工具调用(否则会被撤回、只留空结果) */
+    @Test
+    fun `预算 - 到点后才要调工具时保留已上屏正文`() = runTest {
+        val h = Harness()
+        var called = false
+        val tool = object : com.agentkeyboard.tools.Tool by EchoTool() {
+            override suspend fun execute(argsJson: String): ToolResult {
+                called = true
+                return ToolResult.ok("ok", "ok")
+            }
+        }
+        val events = mutableListOf<AgentEvent>()
+        val engine = h.buildEngine(
+            this, AgentToolRegistry(listOf(tool), h.gate, h.logs),
+            llm = { _, _, _, _, _, _, onDelta ->
+                onDelta(answerHead)
+                delay(answerFinishedAt(10_000))
+                ToolCallResult.ToolCalls(answerHead, listOf(EngineToolCall("c1", "fetch_page", "{}")))
+            },
+            monotonicClock = { testScheduler.currentTime * 1_000_000L },
+        )
+        val collection = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            engine.events.collect { events += it }
+        }
+        engine.start(Task(TaskType.ASK, "问")).join()
+
+        assertEquals(answerFinishedAt(10_000), testScheduler.currentTime)
+        assertFalse("时限到了之后不再执行工具", called)
+        val incomplete = events.filterIsInstance<AgentEvent.Incomplete>().single()
+        assertEquals(answerHead, incomplete.content)
+        assertTrue(incomplete.reason.contains("超时中断"))
+        assertTrue("正文不被撤回", events.none { it is AgentEvent.ContentReset })
+        collection.cancel()
+    }
+
+    /** 回答阶段不设时限,但仍有兜底上限(防服务端只发心跳不出字):兜底时限 + 10 分钟后掐断 */
+    @Test
+    fun `预算 - 回答阶段只有兜底上限`() = runTest {
+        val h = Harness()
+        val events = mutableListOf<AgentEvent>()
+        val engine = h.buildEngine(
+            this,
+            llm = { _, _, _, _, _, _, onDelta ->
+                onDelta(answerHead)
+                delay(askWallMs + AgentRuntime.ANSWER_MAX_MS + 40_000)
+                ToolCallResult.Content(answerHead)
+            },
+            monotonicClock = { testScheduler.currentTime * 1_000_000L },
+        )
+        val collection = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            engine.events.collect { events += it }
+        }
+        engine.start(Task(TaskType.ASK, "问")).join()
+
+        assertEquals(askWallMs + AgentRuntime.ANSWER_MAX_MS, testScheduler.currentTime)
+        assertEquals(answerHead, events.filterIsInstance<AgentEvent.Incomplete>().single().content)
         collection.cancel()
     }
 
@@ -1516,13 +1644,13 @@ class AgentRuntimeTest {
         val h = Harness()
         var nowNs = 0L
         val clock: () -> Long = { nowNs }
-        // 用户每次看 60 秒(超过 ASK 的 30s 预算)才点允许:首次明示与出网确认各等一次
+        // 用户每次看很久(单次就超过 ASK 的整轮兜底时限)才点允许:首次明示与出网确认各等一次
         // (web_search / kb_search 已默认可用、不弹询问,所以用仍需授权的出网工具 fetch_page)
         val slowUserGate = PermissionGate(
             h.states, h.logs,
             ConfirmationResolver { request ->
                 h.confirmations += request
-                nowNs += 60_000_000_000L
+                nowNs += ms(askWallMs + 60_000)
                 true
             },
             monotonicClock = clock,
@@ -1556,10 +1684,79 @@ class AgentRuntimeTest {
         assertTrue("两次确认都等了用户", h.confirmations.size >= 2)
         val finished = events.filterIsInstance<AgentEvent.Finished>().single()
         assertEquals("回答", finished.content)
-        assertFalse("没有被时间预算掐掉", finished.summary.partial)
+        assertFalse("没有被时限掐掉", finished.summary.partial)
         assertTrue("总耗时扣掉了等待用户的时间", finished.summary.totalMs < 30_000L)
         collectJob.cancel(); scope.coroutineContext[Job]?.cancelChildren()
     }
+    }
+
+    /**
+     * 原地打转的兜底(参照成熟 harness 的循环检测):同一调用(工具 + 参数完全相同)执行到上限后不再执行,
+     * 回喂结构化错误;连续被拒达到失败上限后本轮停用该工具,模型只能基于已有资料作答。
+     */
+    @Test
+    fun `循环检测 - 同一调用重复到上限后不再执行并转入作答`() = runTest {
+        val h = Harness()
+        var executed = 0
+        val tool = object : com.agentkeyboard.tools.Tool by EchoTool() {
+            override suspend fun execute(argsJson: String): ToolResult {
+                executed++
+                return ToolResult.ok("ok", "ok")
+            }
+        }
+        val args = """{"query":"同一个检索词"}"""
+        repeat(AgentRuntime.MAX_IDENTICAL_CALLS + 2) { i ->
+            h.llmScript += ToolCallResult.ToolCalls("", listOf(EngineToolCall("c$i", "fetch_page", args)))
+        }
+        h.llmScript += ToolCallResult.Content("基于已有资料作答")
+        val engine = h.buildEngine(this, AgentToolRegistry(listOf(tool), h.gate, h.logs))
+        val events = mutableListOf<AgentEvent>()
+        val collection = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            engine.events.collect { events += it }
+        }
+        engine.start(Task(TaskType.ASK, "查资料")).join()
+        advanceUntilIdle()
+
+        assertEquals("前三次照常执行", AgentRuntime.MAX_IDENTICAL_CALLS, executed)
+        val refused = events.filterIsInstance<AgentEvent.StepFinished>().filter { !it.result.ok }
+        assertEquals(2, refused.size)
+        assertTrue(refused.all { it.result.raw.contains("重复调用") })
+        assertEquals(com.agentkeyboard.tools.ToolErrorCodes.BAD_PARAMS, refused.first().result.errorCode)
+        // 第二次被拒之后,本轮不再向模型提供这个工具;模型转而作答
+        val requests = h.receivedToolIds.size
+        assertTrue(h.receivedToolIds[requests - 2].contains("fetch_page"))
+        assertTrue("停用后不再提供该工具", h.receivedToolIds.last().isEmpty())
+        // 有被拒的调用、又没有可引用来源:回答保留,但不声称完成核验
+        assertEquals("基于已有资料作答", events.filterIsInstance<AgentEvent.Incomplete>().single().content)
+        collection.cancel()
+    }
+
+    /** 换了参数就不算重复:检索词不同的调用照常执行 */
+    @Test
+    fun `循环检测 - 参数不同的调用不算重复`() = runTest {
+        val h = Harness()
+        val sent = mutableListOf<String>()
+        val tool = object : com.agentkeyboard.tools.Tool by EchoTool() {
+            override suspend fun execute(argsJson: String): ToolResult {
+                sent += argsJson
+                return ToolResult.ok("ok", "ok")
+            }
+        }
+        repeat(AgentRuntime.MAX_IDENTICAL_CALLS + 2) { i ->
+            h.llmScript += ToolCallResult.ToolCalls("", listOf(EngineToolCall("c$i", "fetch_page", """{"query":"第${i}个检索词"}""")))
+        }
+        h.llmScript += ToolCallResult.Content("作答")
+        val engine = h.buildEngine(this, AgentToolRegistry(listOf(tool), h.gate, h.logs))
+        val events = mutableListOf<AgentEvent>()
+        val collection = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            engine.events.collect { events += it }
+        }
+        engine.start(Task(TaskType.ASK, "查资料")).join()
+        advanceUntilIdle()
+
+        assertEquals(AgentRuntime.MAX_IDENTICAL_CALLS + 2, sent.size)
+        assertTrue(events.filterIsInstance<AgentEvent.StepFinished>().all { it.result.ok })
+        collection.cancel()
     }
 
     /** 内容过滤中断:保留已生成内容,StopReason=FILTERED */
@@ -2922,12 +3119,14 @@ class AgentRuntimeTest {
             val shrink = finished.summary.steps.single { it.kind == AgentTraceStep.KIND_CONTEXT }
             assertEquals(400, shrink.httpStatus)
             assertFalse(shrink.isTool)
-            // 报告过的上限之后一直生效,但只收窄:没指定的窗口仍是保守默认
+            // 报告过的上限之后一直生效,只收窄不放宽:显式设置的 200k 被收窄到 32k;
+            // 没有显式设置时,默认窗口同样被它收窄——所以「默认窗口按大了算」不会出错
             assertEquals(32_000, com.agentkeyboard.data.model.ModelWindows.resolve(0, 200_000, "context-test-model"))
             assertEquals(
-                com.agentkeyboard.data.model.ModelWindows.DEFAULT_WINDOW_TOKENS,
-                com.agentkeyboard.data.model.ModelWindows.resolve(0, 0, "context-test-model"),
+                "默认窗口大于服务端报告过的上限时,以报告过的上限为准",
+                32_000, com.agentkeyboard.data.model.ModelWindows.resolve(0, 0, "context-test-model"),
             )
+            assertTrue(com.agentkeyboard.data.model.ModelWindows.DEFAULT_WINDOW_TOKENS > 200_000)
             collector.cancel(); scope.coroutineContext[Job]?.cancelChildren()
         } finally {
             com.agentkeyboard.data.model.ModelWindows.clearLearnedForTest()

@@ -50,6 +50,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** LLM 调用函数抽象(M1-T6 改流式:默认 EngineClient.streamWithTools;单测注入 fake 忽略 onDelta) */
 typealias LlmCallFn = suspend (
@@ -70,7 +71,7 @@ private class StreamInterrupted(
 
 /**
  * 单一 Turn/Step 运行时：每次模型请求为一步，工具由应用白名单选择并经过
- * AgentToolRegistry；步数/时间/token 预算耗尽时追加一次禁用工具的收尾请求，
+ * AgentToolRegistry；步数或兜底时限用尽时追加一次禁用工具的收尾请求，
  * 来源拒绝或工具策略违规以 INCOMPLETE 结束。
  */
 class AgentRuntime(
@@ -116,7 +117,14 @@ class AgentRuntime(
          */
         const val DEFAULT_TOOL_STEPS = 6
         /** 防止模型无进展地反复调工具导致费用失控 */
-        const val MAX_STEPS_HARD_CAP = 12
+        const val MAX_STEPS_HARD_CAP = 32
+
+        /**
+         * 同一调用(工具 + 参数完全相同)在一轮里最多执行这么多次,再重复就不再执行(参照成熟 harness 的
+         * 循环检测):同样的调用结果不会变,模型多半是在原地打转。被拒的调用回喂结构化错误,
+         * 连续被拒达到 [MAX_TOOL_FAILURES] 次后本轮停用该工具,模型只能基于已有资料作答。
+         */
+        const val MAX_IDENTICAL_CALLS = 3
 
 
         /**
@@ -141,6 +149,21 @@ class AgentRuntime(
 
         /** 一轮里因上下文超长重发的最多次数 */
         const val MAX_CONTEXT_SHRINKS = 3
+
+        /**
+         * 兜底时限到点时,模型正在写回答的流不掐——回答是按字流出来的,写多久取决于长度和出字速度,
+         * 到点就掐等于让用户白等一场、只拿到半截。写多长都让它写完;卡住才断(首 token / 块间读超时),
+         * 用户随时可以手动停止。
+         * 「正在写回答」的判据:不带工具的请求出了字,或带工具的请求已上屏正文达到 [ANSWER_GRACE_MIN_CHARS]
+         * (工具步的前言一般只有几个字)。
+         */
+        const val ANSWER_GRACE_MIN_CHARS = 200
+
+        /**
+         * 回答阶段在实践中的上限(SDK 默认的整次请求上限,10 分钟):只是兜底,防服务端不停发心跳
+         * 却不出字;正常回答远用不到。
+         */
+        const val ANSWER_MAX_MS = 600_000L
     }
 
     private val _events = eventsFlow ?: MutableSharedFlow<AgentEvent>(
@@ -448,17 +471,35 @@ class AgentRuntime(
                 "参数里带有密钥或用户没有提到的配置信息，不能发给工具：去掉这些内容后重新调用。",
             )
 
+            /** 同一调用(工具 + 参数)本轮已尝试的次数;批内并发执行,用并发容器 */
+            val attemptedCalls = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+            fun repeatKey(call: EngineToolCall): String = call.name + "\u0001" + call.argumentsJson
+
+            /** 原地打转:同样的调用重复到上限之后不再执行 */
+            fun repeatedCallResult(times: Int): ToolResult = ToolResult.error(
+                "重复调用:同样的调用本轮已尝试 $times 次，结果不会改变，未执行", ToolErrorCodes.BAD_PARAMS, retryable = false,
+                "你在重复同一个调用，结果不会变。不要再用相同的参数调用它：基于已有的资料作答，或换一个不同的检索词。",
+            )
+
             /** 执行一次调用(已过截止、参数不可外发或工具不可用时直接给出原因);[ran] = 是否真的交给了注册表 */
             suspend fun runTool(call: EngineToolCall): ToolExecution = toolSlots.withPermit {
                 when {
                     deadline.remainingMs() <= 0L -> ToolExecution(
-                        // 时间预算已用完:余下工具不再执行,回喂超时结果,避免整轮被拖过截止点
-                        ToolResult.error("时间预算已用完，未执行", ToolErrorCodes.TIMEOUT, retryable = true), ran = false,
+                        // 兜底时限已到:余下工具不再执行,回喂超时结果
+                        ToolResult.error("本轮时间上限已到，未执行", ToolErrorCodes.TIMEOUT, retryable = true), ran = false,
                     )
                     call.id in blockedArgsIds -> ToolExecution(blockedArgsResult(), ran = false)
-                    isOffered(call) -> ToolExecution(
-                        registry.execute(ToolCall(call.id, call.name, call.argumentsJson), taint, sessionId), ran = true,
-                    )
+                    isOffered(call) -> {
+                        val attempts = attemptedCalls.merge(repeatKey(call), 1, Int::plus) ?: 1
+                        if (attempts > MAX_IDENTICAL_CALLS) {
+                            ToolExecution(repeatedCallResult(attempts), ran = false, countsAsFailure = true)
+                        } else {
+                            ToolExecution(
+                                registry.execute(ToolCall(call.id, call.name, call.argumentsJson), taint, sessionId), ran = true,
+                            )
+                        }
+                    }
                     else -> ToolExecution(unavailableResult(call), ran = false)
                 }
             }
@@ -525,7 +566,7 @@ class AgentRuntime(
                 }
                 val denied = toolResult.raw == TOOL_USER_DENIED
                 // 同一工具本轮失败达到上限:从后续步骤的工具列表移除,并在回喂里告诉模型
-                if (!toolResult.ok && execution?.ran == true && !denied) {
+                if (!toolResult.ok && execution?.countsAsFailure == true && !denied) {
                     val failures = (toolFailures[call.name] ?: 0) + 1
                     toolFailures[call.name] = failures
                     if (failures >= MAX_TOOL_FAILURES && offeredIds.remove(call.name)) {
@@ -612,13 +653,9 @@ class AgentRuntime(
                 return true
             }
             while (step < stepLimit) {
-                // 时间预算剩不到 25%,或累计输入 token 超限时退出循环,交给收尾请求
+                // 兜底时限剩不到 25%(正常用不到)时退出循环,交给收尾请求
                 if (deadline.remainingMs() < budget.wallClockMs / 4) {
                     stopReason = StopReason.TIME_BUDGET
-                    break
-                }
-                if (runUsage.promptTokens > budget.maxPromptTokens) {
-                    stopReason = StopReason.TOKEN_BUDGET
                     break
                 }
                 step++
@@ -696,6 +733,14 @@ class AgentRuntime(
                         break
                     }
                     is ToolCallResult.ToolCalls -> {
+                        if (deadline.remainingMs() <= 0L && result.content.isNotBlank()) {
+                            // 写了一段正文后、预算才用完又要调工具:检索和收尾都来不及了,
+                            // 已上屏的文字就是能交付的结果,不再转入工具调用(否则会被撤回、只留下空结果)
+                            interrupted = StreamInterrupted(
+                                result.content, budgetExhausted = true, SocketTimeoutException("time budget exhausted"),
+                            )
+                            break
+                        }
                         // 本轮转为工具调用:模型可能先流出了"我来查一下"之类的草稿,随后并不作为回答保留
                         _events.emit(AgentEvent.ContentReset)
                         // 模型重复返回同一 toolCallId 视为一次调用:双份 tool 回复会破坏
@@ -845,8 +890,7 @@ class AgentRuntime(
                         persistAssistant(sessionId, step + 1, finalText, null, citations)
                     }
                     incompleteReason = when (stopReason) {
-                        StopReason.TIME_BUDGET -> "已达到本轮时间预算，任务未完成"
-                        StopReason.TOKEN_BUDGET -> "已达到本轮 token 预算，任务未完成"
+                        StopReason.TIME_BUDGET -> "已达到本轮时间上限，任务未完成"
                         else -> "已达到本轮 $stepLimit 步上限，任务未完成"
                     }
                 }
@@ -1051,12 +1095,18 @@ class AgentRuntime(
         var fromStartRetries = 0
         while (true) {
             if (!gate.ensureLlmDisclosed(sessionId, includesProfile, cfg.baseUrl)) throw LlmCallDeniedException()
-            stream.requestTimeout = requestTimeout(budget, deadline.remainingMs())
+            // 整次请求的上限留足回答阶段:到点后掐不掐由看门狗按「是不是在写回答」决定
+            stream.requestTimeout = requestTimeout(budget, deadline.remainingMs(), ANSWER_MAX_MS)
             /** 本次尝试已上屏的文本 */
             var draft = ""
+            /** 已上屏的字符数(续写时含前缀);看门狗在别的协程里读,用原子量保证可见 */
+            val shownChars = AtomicInteger()
             val startedAt = monotonicClock()
             try {
-                val result = callWithinDeadline(deadline.remainingMs(), stream) {
+                val result = callWithinDeadline(deadline.remainingMs(), stream, answering = {
+                    // 不带工具的请求(收尾、单轮动作、续写)只可能是在写回答;带工具的要已有可观正文
+                    callTools.isEmpty() || prefix.isNotEmpty() || shownChars.get() >= ANSWER_GRACE_MIN_CHARS
+                }) {
                     // 流式放开:草稿先上屏供阅读,但草稿卡不可插入;完整回答须再通过内容检查才转为可交付结果。
                     // 检查不通过 / 即将转入工具调用时发 ContentReset 撤回草稿。
                     // 挂起式 emit(非 tryEmit):onDelta 在 IO 线程且首帧常早于面板收集器就绪,
@@ -1066,6 +1116,7 @@ class AgentRuntime(
                         if (stream.cancelRequested) return@llmCall
                         stream.onFirstChunk?.invoke()
                         draft = accumulated
+                        shownChars.set(prefix.length + accumulated.length)
                         _events.emit(AgentEvent.ContentDelta(prefix + accumulated))
                     }
                 }
@@ -1119,16 +1170,23 @@ class AgentRuntime(
      * 给一次模型调用加硬截止(整轮的时间预算落到每次请求上):到点先关底层流——SDK 的阻塞读
      * 不响应协程取消,不关流就得等读自己返回;随后调用以超时失败。等待用户确认发生在调用之外,不受影响。
      * 响应头回来之前底层流还不存在,这一段由 [requestTimeout] 里的整次请求超时约束。
+     *
+     * 到点时先问 [answering]:正在写回答的流不掐,让模型写完(只留 [ANSWER_MAX_MS] 兜底);其余立即掐。
      */
     private suspend fun <T> callWithinDeadline(
         timeoutMs: Long,
         stream: com.agentkeyboard.ai.StreamingHandle,
+        answering: () -> Boolean = { false },
         block: suspend () -> T,
     ): T = coroutineScope {
         val done = AtomicBoolean(false)
         val watchdog = launch {
             delay(timeoutMs.coerceAtLeast(1L))
             if (done.get()) return@launch
+            if (answering()) {
+                delay(ANSWER_MAX_MS)
+                if (done.get()) return@launch
+            }
             stream.cancel()
             throw SocketTimeoutException("time budget exhausted")
         }
@@ -1245,8 +1303,11 @@ class AgentRuntime(
     }
 }
 
-/** 一次工具执行的结果;[ran] = 是否真的交给了注册表执行 */
-private class ToolExecution(val result: ToolResult, val ran: Boolean)
+/**
+ * 一次工具执行的结果;[ran] = 是否真的交给了注册表执行;
+ * [countsAsFailure] = 失败时是否计入「同一工具连续失败」(没有轮到执行的不算,重复调用被拒的算)
+ */
+private class ToolExecution(val result: ToolResult, val ran: Boolean, val countsAsFailure: Boolean = ran)
 
 /** 一批工具调用的执行分段:Group = 组内并发,Single = 单独执行(可能弹确认条,或写输入框) */
 private sealed interface ToolSegment {
@@ -1275,35 +1336,55 @@ private fun diagnosticRecord(at: Long, type: TaskType, event: AgentEvent): RunRe
     else -> null
 }
 
-/** 单次 run 的预算:工具步数、总时限、首 token 超时、累计输入 token 上限 */
+/**
+ * 单次 run 的预算:工具步数、整轮兜底时限、首 token 超时。
+ * [wallClockMs] 不是「用户最多等多久」,只是保证一轮一定会结束的兜底:正常情况下远用不到,
+ * 真正约束一轮的是「用户随时可停 + 单次请求超时 + 重复调用检测」。不按轮限 token:
+ * 上下文大了走折叠(见 [ContextCompactor]),不拒绝。
+ */
 data class RunBudget(
     val maxToolSteps: Int,
     val wallClockMs: Long,
     val firstTokenTimeoutMs: Long,
-    val maxPromptTokens: Int,
 )
 
-/** 按任务类型分档的预算(输入法场景:用户在打字框前等待) */
-internal fun budgetFor(type: TaskType): RunBudget =
-    if (type == TaskType.REWRITE || type == TaskType.TRANSLATE) RunBudget(0, 12_000, 8_000, 16_000)
-    else if (type == TaskType.HELP_WRITE) RunBudget(2, 20_000, 10_000, 32_000)
-    else if (type == TaskType.ASK) RunBudget(4, 30_000, 12_000, 48_000)
-    else if (type == TaskType.KNOWLEDGE_ASK) RunBudget(8, 45_000, 15_000, 96_000)
-    else RunBudget(10, 60_000, 15_000, 128_000)
+/** 整轮兜底时限(SDK 默认的整次请求上限,10 分钟):所有任务类型相同 */
+internal const val RUN_MAX_MS = 600_000L
+
+/**
+ * 按任务类型分档的预算。口径参照成熟的 agent harness(Claude Code、Codex CLI、Gemini CLI、LangGraph、
+ * Pydantic AI 等):**不设整轮时限、不按轮限用量**,用户随时可以停;卡住由单次请求的首 token / 块间读超时
+ * 发现;模型原地打转由重复调用检测管([MAX_IDENTICAL_CALLS])。
+ * 步数上限是高位兜底(与 LangGraph 默认的 25 同量级),到了也只是转成不带工具的收尾作答,不算失败。
+ */
+internal fun budgetFor(type: TaskType): RunBudget = when (type) {
+    // 单轮模板路径:整轮不带工具,一次直出
+    TaskType.REWRITE, TaskType.TRANSLATE -> RunBudget(0, RUN_MAX_MS, 8_000)
+    TaskType.HELP_WRITE -> RunBudget(2, RUN_MAX_MS, 10_000)
+    TaskType.ASK -> RunBudget(12, RUN_MAX_MS, 12_000)
+    TaskType.KNOWLEDGE_ASK -> RunBudget(25, RUN_MAX_MS, 15_000)
+    else -> RunBudget(25, RUN_MAX_MS, 15_000)
+}
 
 /**
  * 按预算拆分的超时:连接固定 5s;读超时 = 首 token 超时(流式下近似首 token 延迟与数据块之间的间隔);
- * 整次请求 = 距本轮截止的剩余时间(上限为总时限)。经 [com.agentkeyboard.ai.StreamingHandle.requestTimeout] 按请求下发。
+ * 整次请求 = 距本轮截止的剩余时间(上限为总时限),再加 [graceMs] 的回答阶段余量。
+ * 经 [com.agentkeyboard.ai.StreamingHandle.requestTimeout] 按请求下发。
  *
  * 整次请求超时必须跟着剩余时间走:响应头回来之前底层流还不存在,运行时的看门狗关不掉它,
- * 建连与等待响应头这一段只有 HTTP 层自己的超时能约束。
+ * 建连与等待响应头这一段只有 HTTP 层自己的超时能约束。余量只是把上限抬高,到点后掐不掐
+ * 由看门狗决定(见 AgentRuntime 的 callWithinDeadline);不在写回答的流不会因此多等。
  */
-internal fun requestTimeout(b: RunBudget, remainingMs: Long = b.wallClockMs): com.openai.core.Timeout =
+internal fun requestTimeout(
+    b: RunBudget,
+    remainingMs: Long = b.wallClockMs,
+    graceMs: Long = 0L,
+): com.openai.core.Timeout =
     com.openai.core.Timeout.builder()
         .connect(java.time.Duration.ofSeconds(BUDGET_CONNECT_TIMEOUT_SECONDS))
         .read(java.time.Duration.ofMillis(b.firstTokenTimeoutMs))
         .write(java.time.Duration.ofMillis(b.firstTokenTimeoutMs))
-        .request(java.time.Duration.ofMillis(minOf(b.wallClockMs, remainingMs).coerceAtLeast(1L)))
+        .request(java.time.Duration.ofMillis(minOf(b.wallClockMs, remainingMs).coerceAtLeast(1L) + graceMs.coerceAtLeast(0L)))
         .build()
 
 private const val BUDGET_CONNECT_TIMEOUT_SECONDS = 5L

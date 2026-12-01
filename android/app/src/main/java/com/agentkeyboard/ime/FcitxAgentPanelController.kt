@@ -52,6 +52,9 @@ import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "AgentPanel"
 
+/** 打开面板后的短窗:面板自己的提交也会让宿主回报光标移动,不算用户点宿主 */
+private const val HOST_REDIRECT_SUPPRESS_MS = 800L
+
 /** Hosts the existing knowledge chat UI inside the active Fcitx input view. */
 internal class FcitxAgentPanelController(
     private val service: FcitxInputMethodService,
@@ -137,6 +140,9 @@ internal class FcitxAgentPanelController(
             return
         }
         visible = true
+        // 打开瞬间 finishComposing 会提交残留预编辑,宿主随之回报一次光标移动:
+        // 那不是用户点进了宿主输入框,短窗内忽略(见 onHostCursorMoved)
+        hostRedirectSuppressedUntil = android.os.SystemClock.elapsedRealtime() + HOST_REDIRECT_SUPPRESS_MS
         state.imeInputMode = true
         inputBuffer.setText(state.input)
         inputRouter.panelBuffer = inputBuffer
@@ -151,6 +157,39 @@ internal class FcitxAgentPanelController(
 
     private fun isUserLocked(): Boolean =
         appContext.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked == false
+
+    /**
+     * 面板开着时宿主光标动了(onUpdateSelection 且不是我们预测的)= 用户点进了宿主输入框:
+     * 键入改道宿主,面板输入框失焦;回答卡与插入按钮保留,正在生成的请求不受影响。
+     * 点面板输入框会切回来([onComposerFocused])。
+     */
+    fun onHostCursorMoved() {
+        if (!visible || !state.imeInputMode) return
+        if (android.os.SystemClock.elapsedRealtime() < hostRedirectSuppressedUntil) return
+        redirectTypingToHost()
+    }
+
+    /** 点面板消息流等空白区域:同样让输入框失焦、键入改道宿主(规则统一:输入框有焦点才打进面板) */
+    fun onPanelBodyTapped() {
+        if (!visible || !state.imeInputMode) return
+        redirectTypingToHost()
+    }
+
+    /** 点面板输入框:键入回到面板(与失焦改道互为往返) */
+    fun onComposerFocused() {
+        if (!visible || state.imeInputMode) return
+        inputRouter.target = ImeTextInputRouter.Target.ASSISTANT
+        state.imeInputMode = true
+        inputBuffer.setText(state.input)
+    }
+
+    private fun redirectTypingToHost() {
+        inputRouter.target = ImeTextInputRouter.Target.HOST
+        state.imeInputMode = false
+    }
+
+    /** 打开面板后的短窗计时不再重复声明,常量见文件头 [HOST_REDIRECT_SUPPRESS_MS] */
+    private var hostRedirectSuppressedUntil = 0L
 
     fun close(clearDraft: Boolean = false) {
         historyOpenJob?.cancel()
@@ -401,7 +440,7 @@ internal class FcitxAgentPanelController(
         state.messages.addAll(messages)
     }
 
-    private fun insertionVerdict(message: PanelMessage.Result): KnowledgeInsertGuard.Verdict {
+    private fun insertionVerdict(message: PanelMessage.Result, replaceMode: Boolean): KnowledgeInsertGuard.Verdict {
         if (service.isAgentPanelBlocked()) return KnowledgeInsertGuard.Verdict.SENSITIVE
         val currentSelection = service.currentInputSelection
         return KnowledgeInsertGuard.verify(
@@ -410,6 +449,7 @@ internal class FcitxAgentPanelController(
             currentGeneration = service.currentAgentEditorGeneration,
             requestedSelection = message.editorSelection,
             currentSelection = EditorSelectionSnapshot(currentSelection.start, currentSelection.end),
+            replaceMode = replaceMode,
         )
     }
 
@@ -531,11 +571,17 @@ internal class FcitxAgentPanelController(
         override fun onInputValueChanged(value: androidx.compose.ui.text.input.TextFieldValue) =
             inputBuffer.setValue(value)
 
+        override fun onComposerFocusGained() = onComposerFocused()
+
+        override fun onPanelBodyTapped() = this@FcitxAgentPanelController.onPanelBodyTapped()
+
         override fun onNewConversation() = startNewConversation()
 
         override fun onInsert(message: PanelMessage.Result) {
             if (!visible || !message.canInsert) return
-            val blockedMessage = when (insertionVerdict(message)) {
+            // 替换模式才校验光标快照(要覆盖的那段文字必须还在原地);纯插入落在当前光标即可,
+            // 否则等回答期间在同框打过字就永远插不进去,按钮形同失效
+            val blockedMessage = when (insertionVerdict(message, replaceMode = message.oldText != null)) {
                 KnowledgeInsertGuard.Verdict.ALLOWED -> null
                 KnowledgeInsertGuard.Verdict.SENSITIVE -> R.string.panel_insert_sensitive
                 KnowledgeInsertGuard.Verdict.EDITOR_CHANGED -> R.string.quick_insert_dropped

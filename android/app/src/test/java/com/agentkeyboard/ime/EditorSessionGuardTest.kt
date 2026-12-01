@@ -44,7 +44,20 @@ class EditorSessionGuardTest {
             ),
         )
         assertEquals(
+            "替换模式才校验光标:旧文字不在原位就不该覆盖",
             KnowledgeInsertGuard.Verdict.SELECTION_CHANGED,
+            KnowledgeInsertGuard.verify(
+                Mode.NORMAL,
+                requestedGeneration = 8,
+                currentGeneration = 8,
+                requestedSelection = requestedSelection,
+                currentSelection = EditorSelectionSnapshot(4, 4),
+                replaceMode = true,
+            ),
+        )
+        assertEquals(
+            "纯插入插到当前光标即可:等待回答期间在同框打过字不该拒插",
+            KnowledgeInsertGuard.Verdict.ALLOWED,
             KnowledgeInsertGuard.verify(
                 Mode.NORMAL,
                 requestedGeneration = 8,
