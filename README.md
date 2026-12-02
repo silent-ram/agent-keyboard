@@ -36,4 +36,10 @@ Debug APK 位于 `android/app/build/outputs/apk/debug/`，包名 `com.agentkeybo
 - [架构](docs/architecture.md) · [测试与验收](docs/testing.md) · [更新记录](CHANGELOG.md)
 - [文档索引](docs/README.md) · [第三方来源与许可](docs/reference/third-party-notices.md) · [提交问题](https://github.com/silent-ram/agent-keyboard/issues)
 
+## 许可证
+
+本项目（打字间 / Agent Keyboard）以 **GNU General Public License v3.0 or later** 发布，SPDX 标识 `GPL-3.0-or-later`，完整条款见仓库根目录 [LICENSE](LICENSE)。Copyright (C) 2026 silent-ram。
+
+键盘基座 fcitx5-android 及其库、native 组件为 **LGPL-2.1-or-later**，随子模块保留原始许可证并打进 APK（`LICENSE-Fcitx5-Android.txt`）；其它第三方依赖遵循各自许可证（Apache-2.0、BSD-2-Clause 等），明细见[第三方来源与许可](docs/reference/third-party-notices.md)。分发本应用的二进制时，请同时提供对应的完整源码。
+
 由 **silent-ram** 维护。Android 应用源码在 `android/`，输入法基座锁定在 `third_party/fcitx5-android/` 子模块。

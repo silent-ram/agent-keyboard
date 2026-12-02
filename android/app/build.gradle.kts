@@ -125,6 +125,10 @@ val syncFcitxAssets by tasks.registering(Sync::class) {
     from(rootDir.parentFile.resolve("third_party/fcitx5-android/LICENSE")) {
         rename { "LICENSE-Fcitx5-Android.txt" }
     }
+    // 本项目自身的许可证随包分发(GPL-3.0-or-later)
+    from(rootDir.parentFile.resolve("LICENSE")) {
+        rename { "LICENSE-Agent-Keyboard.txt" }
+    }
     from(rootDir.parentFile.resolve("docs/privacy.md"))
     into(layout.buildDirectory.dir("generated/fcitx/assets"))
 }
