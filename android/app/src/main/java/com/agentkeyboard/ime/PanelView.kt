@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -54,6 +55,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -87,8 +89,11 @@ import com.agentkeyboard.data.model.ModelStore
 import com.agentkeyboard.ui.AssistantIcon
 import com.agentkeyboard.ui.AssistantIconButton
 import com.agentkeyboard.ui.AssistantTheme
+import com.agentkeyboard.ui.answerPlainText
 import com.agentkeyboard.ui.formatAnswerText
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.launch
 
 // ==================== 视觉常量(M3-C audit#7:抽为 AppTheme light/dark 双套) ====================
 private val PrimaryBlue @Composable get() = AppTheme.componentColors.primary
@@ -403,12 +408,30 @@ private fun ChipSheet(state: PanelUiState, callbacks: PanelCallbacks) {
 private fun AgentChatArea(state: PanelUiState, callbacks: PanelCallbacks) {
     val listState = rememberLazyListState()
     // P3(评审修正单):key 加流式卡文本——流式回答增长时持续自动滚到底,
-    // 否则逐字渲染只在 messages.size 变化时滚一次,长回答看不到最新内容
+    // 否则逐字渲染只在 messages.size 变化时滚一次,长回答看不到最新内容。
+    // 用户上滑离开底部即停止跟随(drag 一开始就停,不再被拽回底部),
+    // 拖回最底或新增消息(新一轮提问)时恢复跟随。
     val streamingText = (state.messages.lastOrNull() as? PanelMessage.Result)
         ?.takeIf { it.streaming }?.text.orEmpty()
     val itemCount = state.messages.size + if (state.profileSuggestion != null) 1 else 0
+    var pinnedToBottom by remember { mutableStateOf(true) }
+    var lastItemCount by remember { mutableStateOf(0) }
+    LaunchedEffect(listState) {
+        launch {
+            listState.interactionSource.interactions.collect { interaction ->
+                if (interaction is DragInteraction.Start) pinnedToBottom = false
+            }
+        }
+        snapshotFlow { listState.isScrollInProgress }
+            .filter { !it }
+            .collect { pinnedToBottom = !listState.canScrollForward }
+    }
     LaunchedEffect(itemCount, streamingText) {
-        if (itemCount > 0) listState.animateScrollToItem(itemCount - 1)
+        if (itemCount > lastItemCount) {
+            pinnedToBottom = true
+            lastItemCount = itemCount
+        }
+        if (itemCount > 0 && pinnedToBottom) listState.animateScrollToItem(itemCount - 1)
     }
     Column(modifier = Modifier.fillMaxSize()) {
         // 「总是允许」撤销条(P1-1 状态提升):确认条已消失仍显示 5s
@@ -661,7 +684,8 @@ private fun ToolCard(card: PanelMessage.ToolCard) {
 private fun ResultCard(message: PanelMessage.Result, callbacks: PanelCallbacks) {
     val replaceMode = message.oldText != null
     val answerText = remember(message.text, message.streaming) {
-        val formatted = formatAnswerText(message.text)
+        // 显示与插入同一口径:纯文本视图(标题/表格/围栏已转为可读排版)再套粗体渲染
+        val formatted = formatAnswerText(answerPlainText(message.text))
         if (message.streaming) formatted + androidx.compose.ui.text.AnnotatedString("▍") else formatted
     }
     // 替换卡原文折叠态(超 3 行折叠,点开全文)

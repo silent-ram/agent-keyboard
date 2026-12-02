@@ -33,7 +33,7 @@ import com.agentkeyboard.ime.panel.PanelReducer
 import com.agentkeyboard.ime.panel.UndoAlwaysController
 import com.agentkeyboard.ime.panel.sessionToListItem
 import com.agentkeyboard.tools.ToolIds
-import com.agentkeyboard.ui.formatAnswerText
+import com.agentkeyboard.ui.answerPlainText
 import com.agentkeyboard.util.Logs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -591,7 +591,8 @@ internal class FcitxAgentPanelController(
                 Toast.makeText(service, blockedMessage, Toast.LENGTH_SHORT).show()
                 return
             }
-            val text = formatAnswerText(message.text).text
+            // 插入的是纯文本视图:Markdown 记号(标题/表格/围栏)已转为可读排版,见 answerPlainText
+            val text = answerPlainText(message.text)
             if (service.currentInputConnection?.commitText(text, 1) != true) {
                 Toast.makeText(service, R.string.panel_insert_editor_rejected, Toast.LENGTH_SHORT).show()
                 return

@@ -637,10 +637,12 @@ private fun ChatLineView(line: ChatLine, onCitation: (Citation) -> Unit) {
             modifier = Modifier.fillMaxWidth(0.96f),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // 2026-11-22:回答正文可直接长按选择复制;下方另有显式「复制」按钮
+            // 2026-11-22:回答正文可直接长按选择复制;下方另有显式「复制」按钮。
+            // 显示与复制都是纯文本视图:Markdown 记号(标题/表格/围栏)转为可读排版
+            val plain = remember(line.text) { com.agentkeyboard.ui.answerPlainText(line.text) }
             androidx.compose.foundation.text.selection.SelectionContainer {
                 Text(
-                    line.text,
+                    plain,
                     // 重试期间草稿保留但灰显,表示这段内容还没定稿
                     color = if (line.retrying) BodyText.copy(alpha = 0.55f) else BodyText,
                     fontSize = 15.sp,
@@ -655,7 +657,7 @@ private fun ChatLineView(line: ChatLine, onCitation: (Citation) -> Unit) {
             AssistantIconButton(
                 R.drawable.ic_baseline_content_copy_24,
                 stringResource(R.string.panel_copy),
-                onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(line.text)) },
+                onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(plain)) },
             )
             line.citations.forEachIndexed { index, citation ->
                 HorizontalDivider(color = AppTheme.colors.lineGray)

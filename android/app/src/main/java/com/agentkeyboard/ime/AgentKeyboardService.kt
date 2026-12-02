@@ -1298,7 +1298,7 @@ class AgentKeyboardService : InputMethodService() {
                 Toast.makeText(this@AgentKeyboardService, R.string.quick_insert_dropped, Toast.LENGTH_SHORT).show()
                 return
             }
-            val text = com.agentkeyboard.ui.formatAnswerText(message.text).text
+            val text = com.agentkeyboard.ui.answerPlainText(message.text)
             if (currentInputConnection?.commitText(text, 1) != true) {
                 Toast.makeText(this@AgentKeyboardService, R.string.panel_insert_editor_rejected, Toast.LENGTH_SHORT).show()
                 return
@@ -1729,7 +1729,7 @@ class AgentKeyboardService : InputMethodService() {
             return
         }
         val old = message.oldText ?: return
-        val new = com.agentkeyboard.ui.formatAnswerText(message.text).text
+        val new = com.agentkeyboard.ui.answerPlainText(message.text)
         val ic = currentInputConnection ?: return
         val outcome = ic.beginBatchRun {
             ReplaceExecutor.execute(ReplaceExecutor.IcOps(ic), old, new, message.fromSelection)
